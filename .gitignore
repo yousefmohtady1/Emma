@@ -1,6 +1,12 @@
 # Build output
 /target/
 
+# Personal adhan sound files
+/*.mp3
+/*.mp4
+/*.m4a
+/*.wav
+
 # Local secrets and machine settings
 .env
 .env.*

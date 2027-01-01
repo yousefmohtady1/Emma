@@ -34,6 +34,7 @@ pub enum Msg {
     Ocr(Result<String, String>),
     Notices(Result<Vec<Notice>, String>),
     Models(Vec<String>),
+    SoundPicked(String),
 }
 
 #[derive(Default)]
@@ -1695,6 +1696,10 @@ impl App {
                 }
                 Err(e) => self.notice_error = e,
             },
+            Msg::SoundPicked(path) => {
+                self.setting("/prayer/adhan_file", &path);
+                self.show_fields();
+            }
             Msg::Models(models) => {
                 self.models = models;
                 self.show_fields();
@@ -2062,7 +2067,9 @@ impl App {
             if now >= at && now < at + window && !self.fired.contains(&key) {
                 self.fired.push(key);
                 self.flash(&format!("Time for {}", prayer::NAMES[i]));
-                win::play_sound(&self.cfg.prayer.adhan_file);
+                if !win::play_sound(&self.cfg.prayer.adhan_file) {
+                    self.flash("Cannot play the adhan file");
+                }
                 if self.cfg.prayer.pause_media && self.track.as_ref().is_some_and(|t| t.playing) {
                     let _ = self.media_tx.send(MediaCmd::Pause);
                 }
@@ -2214,8 +2221,23 @@ impl App {
         } else {
             match key {
                 "open-data" => win::open(&config::dir().to_string_lossy()),
-                "test-sound" => win::play_sound(&self.cfg.prayer.adhan_file),
+                "test-sound" => {
+                    if !win::play_sound(&self.cfg.prayer.adhan_file) {
+                        status = "Cannot play that file";
+                    }
+                }
                 "stop-sound" => win::stop_sound(),
+                "browse-adhan" => {
+                    // The dialog has its own message loop, so it must not run while the app is borrowed.
+                    let tx = self.tx.clone();
+                    let owner = self.settings_ui.as_ref().and_then(|s| win::hwnd(s.window())).map_or(0, |h| h.0 as isize);
+                    std::thread::spawn(move || {
+                        if let Some(path) = win::pick_sound(owner) {
+                            let _ = tx.send(Msg::SoundPicked(path));
+                        }
+                    });
+                    status = "Choose a file";
+                }
                 "refresh-models" => self.load_models(),
                 "refresh-online" => self.fetch_online(),
                 _ => {

@@ -8,11 +8,15 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::Media::Multimedia::mciSendStringW;
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::StorageFile;
+use windows::Media::Core::MediaSource;
+use windows::Media::Playback::MediaPlayer;
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
@@ -448,28 +452,72 @@ pub fn set_autostart(on: bool) -> bool {
     }
 }
 
-/// Plays the given mp3 or wav file, or the Windows notification sound when empty.
-pub fn play_sound(file: &str) {
+thread_local! {
+    /// Kept alive while the adhan plays; only the UI thread uses it.
+    static PLAYER: std::cell::RefCell<Option<MediaPlayer>> = const { std::cell::RefCell::new(None) };
+}
+
+fn notification_sound() {
     unsafe {
-        if file.trim().is_empty() {
-            let _ = PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_ASYNC);
-            return;
-        }
-        let run = |cmd: String| {
-            let c = wide(&cmd);
-            mciSendStringW(PCWSTR(c.as_ptr()), None, None)
-        };
-        run("close emma".into());
-        if run(format!("open \"{}\" alias emma", file.trim().replace('"', ""))) == 0 {
-            run("play emma".into());
-        }
+        let _ = PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_ASYNC);
     }
 }
 
+fn start_player(path: &str, volume: f64) -> windows::core::Result<MediaPlayer> {
+    let player = MediaPlayer::new()?;
+    // Decoding errors arrive later, on another thread: still make some noise.
+    player.MediaFailed(&TypedEventHandler::new(|_, _| {
+        notification_sound();
+        Ok(())
+    }))?;
+    player.SetVolume(volume)?;
+    // Not a file:// address: the player cannot find non-ASCII names through one.
+    let file = StorageFile::GetFileFromPathAsync(&path.replace('/', "\\").into())?.get()?;
+    player.SetSource(&MediaSource::CreateFromStorageFile(&file)?)?;
+    player.Play()?;
+    Ok(player)
+}
+
+/// Plays a sound or video file, or the Windows notification sound when `file` is empty.
+/// Returns false, after the notification sound, when the file cannot be played.
+pub fn play_sound(file: &str) -> bool {
+    let path = file.trim().replace('"', "");
+    stop_sound();
+    if path.is_empty() {
+        notification_sound();
+        return true;
+    }
+    let player = std::path::Path::new(&path).is_file().then(|| start_player(&path, 1.0).ok()).flatten();
+    let ok = player.is_some();
+    if !ok {
+        notification_sound();
+    }
+    PLAYER.with(|p| *p.borrow_mut() = player);
+    ok
+}
+
 pub fn stop_sound() {
-    let c = wide("close emma");
+    if let Some(player) = PLAYER.with(|p| p.borrow_mut().take()) {
+        let _ = player.Close();
+    }
+}
+
+/// Asks for a sound file. Blocks until the dialog closes, so call it from its own thread.
+pub fn pick_sound(owner: isize) -> Option<String> {
     unsafe {
-        mciSendStringW(PCWSTR(c.as_ptr()), None, None);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let filter = [
+            COMDLG_FILTERSPEC { pszName: w!("Sound files"), pszSpec: w!("*.mp3;*.wav;*.m4a;*.mp4") },
+            COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+        ];
+        dialog.SetFileTypes(&filter).ok()?;
+        // Fails when the user cancels.
+        dialog.Show((owner != 0).then(|| HWND(owner as *mut _))).ok()?;
+        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path
     }
 }
 
@@ -501,6 +549,33 @@ mod tests {
         let now = super::brightness().expect("no brightness");
         assert!(super::set_brightness(now));
         assert_eq!(super::brightness(), Some(now));
+    }
+
+    #[test]
+    #[ignore = "set EMMA_SOUND to a media file; plays it muted"]
+    fn sound_file_plays() {
+        let path = std::env::var("EMMA_SOUND").expect("EMMA_SOUND");
+        let player = super::start_player(&path, 0.0).expect("player");
+        player
+            .MediaFailed(&windows::Foundation::TypedEventHandler::new(|_, args: windows::core::Ref<'_, windows::Media::Playback::MediaPlayerFailedEventArgs>| {
+                if let Some(a) = args.as_ref() {
+                    println!("failed: {:?} {:?} {:?}", a.Error(), a.ErrorMessage(), a.ExtendedErrorCode());
+                }
+                Ok(())
+            }))
+            .expect("handler");
+        let session = player.PlaybackSession().expect("session");
+        let mut position = 0;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            position = session.Position().expect("position").Duration;
+            if position > 0 {
+                break;
+            }
+        }
+        let length = session.NaturalDuration().expect("length").Duration;
+        println!("state {:?}, position {:.1}s of {:.1}s", session.PlaybackState(), position as f64 / 1e7, length as f64 / 1e7);
+        assert!(position > 0);
     }
 
     #[test]
